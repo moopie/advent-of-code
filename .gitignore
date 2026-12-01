@@ -3,6 +3,7 @@
 **/bin
 **/obj
 **/dist-newstyle
+**/.zig-cache
 **/*.txt
 .idea
 *.user
