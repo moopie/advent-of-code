@@ -4,6 +4,7 @@
 - [2023](https://adventofcode.com/2023): C#
 - [2024](https://adventofcode.com/2024): Rust
 - [2025](https://adventofcode.com/2025): Go
+- [2026](https://adventofcode.com/2026): Zig
 
 ## Notes
 
