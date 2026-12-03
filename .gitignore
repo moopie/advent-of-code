@@ -4,6 +4,7 @@
 **/obj
 **/dist-newstyle
 **/.zig-cache
+**/.zig-out
 **/*.txt
 .idea
 *.user
