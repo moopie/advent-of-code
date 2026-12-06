@@ -1,15 +1,20 @@
 const std = @import("std");
 
+pub const ReadOptions = struct {
+    path: []const u8 = "input.txt",
+    max_bytes: usize = 10 * 1024 * 1024,
+};
+
 pub fn readInputFile(
     io: std.Io,
     allocator: std.mem.Allocator,
-    path: []const u8,
+    options: ReadOptions,
 ) std.Io.Dir.ReadFileAllocError![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(
         io,
-        path,
+        options.path,
         allocator,
-        .limited(10 * 1024 * 1024),
+        .limited(options.max_bytes),
     );
 }
 
@@ -40,9 +45,12 @@ test "splitLines splits on newline" {
 }
 
 test "readInputFile reads a file" {
-    const contents = try readInputFile(std.testing.io, std.testing.allocator, "README.md");
+    const contents = try readInputFile(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .path = "README.md" },
+    );
     defer std.testing.allocator.free(contents);
 
     try std.testing.expect(std.mem.startsWith(u8, contents, "# core\n"));
 }
-
