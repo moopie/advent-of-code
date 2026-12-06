@@ -13,6 +13,32 @@ pub fn readInputFile(
     );
 }
 
+pub fn splitLines(
+    allocator: std.mem.Allocator,
+    contents: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const trimmed = std.mem.trimEnd(u8, contents, "\n");
+    var lines: std.ArrayList([]const u8) = .empty;
+    errdefer lines.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    while (it.next()) |line| {
+        try lines.append(allocator, line);
+    }
+    return lines.toOwnedSlice(allocator);
+}
+
+test "splitLines splits on newline" {
+    const lines = try splitLines(std.testing.allocator, "ab\ncd\n\nef\n");
+    defer std.testing.allocator.free(lines);
+
+    try std.testing.expectEqual(4, lines.len);
+    try std.testing.expectEqualStrings("ab", lines[0]);
+    try std.testing.expectEqualStrings("cd", lines[1]);
+    try std.testing.expectEqualStrings("", lines[2]);
+    try std.testing.expectEqualStrings("ef", lines[3]);
+}
+
 test "readInputFile reads a file" {
     const contents = try readInputFile(std.testing.io, std.testing.allocator, "README.md");
     defer std.testing.allocator.free(contents);
