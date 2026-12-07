@@ -33,6 +33,15 @@ pub fn splitLines(
     return lines.toOwnedSlice(allocator);
 }
 
+pub fn readInputLines(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    options: ReadOptions,
+) (std.Io.Dir.ReadFileAllocError || std.mem.Allocator.Error)![]const []const u8 {
+    const contents = try readInputFile(io, allocator, options);
+    return splitLines(allocator, contents);
+}
+
 test "splitLines splits on newline" {
     const lines = try splitLines(std.testing.allocator, "ab\ncd\n\nef\n");
     defer std.testing.allocator.free(lines);
@@ -53,4 +62,16 @@ test "readInputFile reads a file" {
     defer std.testing.allocator.free(contents);
 
     try std.testing.expect(std.mem.startsWith(u8, contents, "# core\n"));
+}
+
+test "readInputLines reads and splits a file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const lines = try readInputLines(
+        std.testing.io,
+        arena.allocator(),
+        .{ .path = "README.md" },
+    );
+    try std.testing.expectEqualStrings("# core", lines[0]);
 }

@@ -17,7 +17,15 @@ pub const Rule = union(enum) {
 
 pub const Error = std.mem.Allocator.Error ||
     std.fmt.ParseIntError ||
-    error{ InvalidLine, Conflict, UnknownLocation };
+    error{
+        InvalidLine,
+        /// Two instructions give the same location different coordinates.
+        Conflict,
+        /// The instructions do not pin this location down.
+        Underdetermined,
+        NotWholeCoordinate,
+        UnknownLocation,
+    };
 
 pub const Instruction = struct {
     name: []const u8,
@@ -60,68 +68,180 @@ pub const Instruction = struct {
             .y = try std.fmt.parseInt(i64, text[comma + 1 ..], 10),
         };
     }
+};
 
-    /// The location this rule gives, or null while its inputs are unknown
-    /// (or the midpoint is not on a whole coordinate).
-    fn apply(
-        self: Instruction,
-        known: *const std.StringHashMapUnmanaged(Point),
-    ) ?Point {
-        return switch (self.rule) {
-            .at => |p| p,
-            .offset => |o| {
-                const base = known.get(o.from) orelse return null;
-                return .{ .x = base.x + o.delta.x, .y = base.y + o.delta.y };
-            },
-            .between => |b| {
-                const a = known.get(b.a) orelse return null;
-                const c = known.get(b.b) orelse return null;
-                return .{
-                    .x = half(a.x + c.x) orelse return null,
-                    .y = half(a.y + c.y) orelse return null,
-                };
-            },
-        };
+/// One linear equation `sum(coef * location) = rhs` with integer
+/// coefficients. The x and y axes share coefficients, so a row carries both
+/// right-hand sides.
+const Row = struct {
+    terms: std.AutoArrayHashMapUnmanaged(u32, i128) = .empty,
+    rhs: [2]i128 = .{ 0, 0 },
+
+    fn deinit(self: *Row, allocator: std.mem.Allocator) void {
+        self.terms.deinit(allocator);
     }
 
-    fn half(sum: i64) ?i64 {
-        return if (@mod(sum, 2) == 0) @divExact(sum, 2) else null;
+    fn addTerm(
+        self: *Row,
+        allocator: std.mem.Allocator,
+        variable: u32,
+        coef: i128,
+    ) Error!void {
+        if (coef == 0) return;
+        const slot = try self.terms.getOrPut(allocator, variable);
+        const sum = if (slot.found_existing)
+            try std.math.add(i128, slot.value_ptr.*, coef)
+        else
+            coef;
+        if (sum == 0) {
+            _ = self.terms.swapRemove(variable);
+        } else {
+            slot.value_ptr.* = sum;
+        }
+    }
+
+    /// Removes `variable` from `self` using `other`, which must contain it,
+    /// by setting self = p * self - a * other where p and a are the
+    /// variable's coefficients in `other` and `self`. Multiplying instead of
+    /// dividing keeps every coefficient an integer.
+    fn eliminate(
+        self: *Row,
+        allocator: std.mem.Allocator,
+        variable: u32,
+        other: *const Row,
+    ) Error!void {
+        const a = self.terms.get(variable) orelse return;
+        const p = other.terms.get(variable).?;
+        const mul = std.math.mul;
+
+        for (self.terms.values()) |*v| v.* = try mul(i128, v.*, p);
+        for (&self.rhs) |*r| r.* = try mul(i128, r.*, p);
+
+        var it = other.terms.iterator();
+        while (it.next()) |e| {
+            try self.addTerm(allocator, e.key_ptr.*, -(try mul(i128, a, e.value_ptr.*)));
+        }
+        for (&self.rhs, other.rhs) |*r, o| {
+            r.* = try std.math.sub(i128, r.*, try mul(i128, a, o));
+        }
+        self.reduce();
+    }
+
+    /// Divides the row by the gcd of all its numbers to keep them small.
+    fn reduce(self: *Row) void {
+        var g: u128 = 0;
+        for (self.terms.values()) |v| g = std.math.gcd(g, @abs(v));
+        for (self.rhs) |r| g = std.math.gcd(g, @abs(r));
+        if (g <= 1) return;
+        const d: i128 = @intCast(g);
+        for (self.terms.values()) |*v| v.* = @divExact(v.*, d);
+        for (&self.rhs) |*r| r.* = @divExact(r.*, d);
     }
 };
 
-/// Names may appear in several instructions, some of which reference
-/// locations that are never defined. Apply every instruction until no new
-/// location resolves, rejecting instructions that contradict each other.
+/// Every instruction is a linear constraint between locations. Names may
+/// have several instructions, and some reference names that are never
+/// defined, so locations are found by solving the whole system rather than
+/// by following definitions.
+pub const System = struct {
+    allocator: std.mem.Allocator,
+    index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Pivot row for each location. A pivot row mentions no other pivot
+    /// location, so a location is solved once its row has a single term.
+    pivots: std.ArrayList(?Row) = .empty,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        instructions: []const Instruction,
+    ) Error!System {
+        var self: System = .{ .allocator = allocator };
+        errdefer self.deinit();
+        for (instructions) |ins| try self.add(ins);
+        return self;
+    }
+
+    pub fn deinit(self: *System) void {
+        for (self.pivots.items) |*p| if (p.*) |*row| row.deinit(self.allocator);
+        self.pivots.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+    }
+
+    pub fn locate(self: System, name: []const u8) Error!Point {
+        const variable = self.index.get(name) orelse return error.UnknownLocation;
+        const row = self.pivots.items[variable] orelse return error.Underdetermined;
+        if (row.terms.count() != 1) return error.Underdetermined;
+        // The row is c * location = rhs.
+        const c = row.terms.values()[0];
+        return .{ .x = try divide(row.rhs[0], c), .y = try divide(row.rhs[1], c) };
+    }
+
+    fn divide(n: i128, d: i128) Error!i64 {
+        if (@rem(n, d) != 0) return error.NotWholeCoordinate;
+        return std.math.cast(i64, @divExact(n, d)) orelse error.Overflow;
+    }
+
+    fn intern(self: *System, name: []const u8) Error!u32 {
+        const entry = try self.index.getOrPut(self.allocator, name);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(self.pivots.items.len);
+            try self.pivots.append(self.allocator, null);
+        }
+        return entry.value_ptr.*;
+    }
+
+    fn add(self: *System, ins: Instruction) Error!void {
+        const gpa = self.allocator;
+        var row: Row = .{};
+        defer row.deinit(gpa);
+
+        const target = try self.intern(ins.name);
+        switch (ins.rule) {
+            .at => |p| {
+                try row.addTerm(gpa, target, 1);
+                row.rhs = .{ p.x, p.y };
+            },
+            .offset => |o| {
+                try row.addTerm(gpa, target, 1);
+                try row.addTerm(gpa, try self.intern(o.from), -1);
+                row.rhs = .{ o.delta.x, o.delta.y };
+            },
+            .between => |b| {
+                try row.addTerm(gpa, target, 2);
+                try row.addTerm(gpa, try self.intern(b.a), -1);
+                try row.addTerm(gpa, try self.intern(b.b), -1);
+            },
+        }
+
+        // Substitute existing pivots. Pivot rows only mention non-pivot
+        // locations besides their own, so one pass leaves none behind.
+        const present = try gpa.dupe(u32, row.terms.keys());
+        defer gpa.free(present);
+        for (present) |v| {
+            const pivot = &(self.pivots.items[v] orelse continue);
+            try row.eliminate(gpa, v, pivot);
+        }
+
+        if (row.terms.count() == 0) {
+            if (row.rhs[0] != 0 or row.rhs[1] != 0) return error.Conflict;
+            return; // redundant instruction
+        }
+
+        const pivot_var = row.terms.keys()[0];
+        for (self.pivots.items) |*p| {
+            const other = &(p.* orelse continue);
+            try other.eliminate(gpa, pivot_var, &row);
+        }
+        self.pivots.items[pivot_var] = row;
+        row = .{};
+    }
+};
+
+/// Coordinates of the location called `name`: SHOVEL for part 1, X for
+/// part 2.
 pub fn locate(
     allocator: std.mem.Allocator,
-    instructions: []const Instruction,
-    name: []const u8,
-) Error!Point {
-    var known: std.StringHashMapUnmanaged(Point) = .empty;
-    defer known.deinit(allocator);
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (instructions) |ins| {
-            const point = ins.apply(&known) orelse continue;
-            const entry = try known.getOrPut(allocator, ins.name);
-            if (entry.found_existing) {
-                if (!std.meta.eql(entry.value_ptr.*, point)) {
-                    return error.Conflict;
-                }
-            } else {
-                entry.value_ptr.* = point;
-                changed = true;
-            }
-        }
-    }
-    return known.get(name) orelse error.UnknownLocation;
-}
-
-pub fn part1(
-    allocator: std.mem.Allocator,
     lines: []const []const u8,
+    name: []const u8,
 ) Error!Point {
     var instructions: std.ArrayList(Instruction) = .empty;
     defer instructions.deinit(allocator);
@@ -129,22 +249,59 @@ pub fn part1(
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
         try instructions.append(allocator, try Instruction.parse(line));
     }
-    return locate(allocator, instructions.items, "SHOVEL");
+    var system = try System.init(allocator, instructions.items);
+    defer system.deinit();
+    return system.locate(name);
 }
 
+const example = [_][]const u8{
+    "A is at 10606,13707",
+    "B is +17,-161 from A",
+    "C is -91,+60 from D",
+    "E is at 10379,13888",
+    "G is +0,-0 from H",
+    "SHOVEL is between F and C",
+    "F is at 9960,13817",
+    "D is between E and B",
+};
+
 test "aoc 2026 day 7 part 1" {
-    const lines = [_][]const u8{
-        "A is at 10606,13707",
-        "B is +17,-161 from A",
-        "C is -91,+60 from D",
-        "E is at 10379,13888",
-        "G is +0,-0 from H",
-        "SHOVEL is between F and C",
-        "F is at 9960,13817",
-        "D is between E and B",
-    };
     try std.testing.expectEqual(
         Point{ .x = 10185, .y = 13797 },
-        try part1(std.testing.allocator, &lines),
+        try locate(std.testing.allocator, &example, "SHOVEL"),
+    );
+}
+
+test "G and H are only known relative to each other" {
+    try std.testing.expectError(
+        error.Underdetermined,
+        locate(std.testing.allocator, &example, "G"),
+    );
+}
+
+test "X found through undefined locations" {
+    // Neither U nor V is defined, and no single instruction resolves
+    // either, but together they pin U at 3,4 (and V at 7,6).
+    const lines = [_][]const u8{
+        "X is +0,+1 from U",
+        "M is between U and V",
+        "M is at 5,5",
+        "V is +4,+2 from U",
+    };
+    try std.testing.expectEqual(
+        Point{ .x = 3, .y = 5 },
+        try locate(std.testing.allocator, &lines, "X"),
+    );
+}
+
+test "contradicting instructions" {
+    const lines = [_][]const u8{
+        "A is at 1,1",
+        "B is +1,+0 from A",
+        "B is at 5,5",
+    };
+    try std.testing.expectError(
+        error.Conflict,
+        locate(std.testing.allocator, &lines, "B"),
     );
 }
