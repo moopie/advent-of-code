@@ -84,11 +84,19 @@ pub fn parseButtons(
     return buttons.toOwnedSlice(allocator);
 }
 
-/// Sum of every distinct value reachable from 0 in at most `max_presses`.
+pub const Limits = struct {
+    /// Stop after this many presses; null means keep going until no new
+    /// values appear.
+    max_presses: ?usize = null,
+    /// Presses that would produce a value above this do nothing.
+    max_value: u64 = std.math.maxInt(u64),
+};
+
+/// Sum of every distinct value reachable from 0 within `limits`.
 pub fn sumReachable(
     allocator: std.mem.Allocator,
     buttons: []const Button,
-    max_presses: usize,
+    limits: Limits,
 ) std.mem.Allocator.Error!u64 {
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(allocator);
@@ -100,11 +108,14 @@ pub fn sumReachable(
     try seen.put(allocator, 0, {});
     try frontier.append(allocator, 0);
 
-    for (0..max_presses) |_| {
+    var presses: usize = 0;
+    while (frontier.items.len > 0) : (presses += 1) {
+        if (limits.max_presses) |max| if (presses == max) break;
         next.clearRetainingCapacity();
         for (frontier.items) |value| {
             for (buttons) |button| {
                 const result = button.press(value) orelse continue;
+                if (result > limits.max_value) continue;
                 const entry = try seen.getOrPut(allocator, result);
                 if (!entry.found_existing) try next.append(allocator, result);
             }
@@ -118,18 +129,35 @@ pub fn sumReachable(
     return total;
 }
 
-pub fn part1(
+fn solve(
     allocator: std.mem.Allocator,
     lines: []const []const u8,
+    limits: Limits,
 ) (std.mem.Allocator.Error || Button.ParseError)!u64 {
     var total: u64 = 0;
     for (lines) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
         const buttons = try parseButtons(allocator, line);
         defer allocator.free(buttons);
-        total += try sumReachable(allocator, buttons, 3);
+        total += try sumReachable(allocator, buttons, limits);
     }
     return total;
+}
+
+pub fn part1(
+    allocator: std.mem.Allocator,
+    lines: []const []const u8,
+) (std.mem.Allocator.Error || Button.ParseError)!u64 {
+    return solve(allocator, lines, .{ .max_presses = 3 });
+}
+
+/// The screen shows at most four digits; presses that would overflow it
+/// do nothing.
+pub fn part2(
+    allocator: std.mem.Allocator,
+    lines: []const []const u8,
+) (std.mem.Allocator.Error || Button.ParseError)!u64 {
+    return solve(allocator, lines, .{ .max_value = 9999 });
 }
 
 test "button presses" {
@@ -157,4 +185,9 @@ test "button presses" {
 test "aoc 2026 day 5 part 1" {
     const lines = [_][]const u8{"[9] [*9] [/2] [1->9] [oct] [bksp]"};
     try std.testing.expectEqual(4268, try part1(std.testing.allocator, &lines));
+}
+
+test "aoc 2026 day 5 part 2" {
+    const lines = [_][]const u8{"[9] [*9] [/2] [1->9] [oct] [bksp]"};
+    try std.testing.expectEqual(35332647, try part2(std.testing.allocator, &lines));
 }

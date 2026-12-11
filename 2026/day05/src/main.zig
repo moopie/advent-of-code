@@ -9,4 +9,5 @@ pub fn main(init: std.process.Init) !void {
     const lines = try core.splitLines(allocator, contents);
 
     std.debug.print("part 1: {d}\n", .{try day05.part1(allocator, lines)});
+    std.debug.print("part 2: {d}\n", .{try day05.part2(allocator, lines)});
 }
